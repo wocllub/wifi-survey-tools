@@ -357,6 +357,8 @@ namespace WifiSurvey.Core
     {
         readonly Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         readonly string path;
+        // 마지막 설정 읽기/쓰기 오류. 비어 있으면 정상이다. UI가 상태 표시에 쓸 수 있다.
+        public string LastError = "";
 
         public Prefs(string path) { this.path = path; Load(); }
 
@@ -381,7 +383,7 @@ namespace WifiSurvey.Core
                     map[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
                 }
             }
-            catch (IOException) { }
+            catch (IOException ex) { LastError = "설정을 읽을 수 없습니다: " + ex.Message; }
         }
         public void Save()
         {
@@ -395,8 +397,9 @@ namespace WifiSurvey.Core
                 s.AppendLine("# WifiSurveyTools 설정 (직접 고쳐도 됩니다)");
                 foreach (string k in keys) s.AppendLine(k + "=" + map[k]);
                 File.WriteAllText(path, s.ToString(), new UTF8Encoding(true));
+                LastError = "";
             }
-            catch (IOException) { }
+            catch (IOException ex) { LastError = "설정을 저장할 수 없습니다: " + ex.Message; }
         }
         public bool Has(string key) { return map.ContainsKey(key); }
         public string Get(string key, string fallback)

@@ -35,8 +35,30 @@ namespace WifiSignalChecker
         public const int OpChannelNumber = 8;
         public const int OpRssi = 0x10000102;
         public const int BssAny = 3;
+        // WLAN_INTERFACE_INFO (wlanapi.h, x64): GUID(16) + WCHAR strInterfaceDescription[256](512)
+        // + WLAN_INTERFACE_STATE(4) = 532. 상태 필드 오프셋은 528이다.
         public const int IfaceItemSize = 532;
+        public const int IfaceStateOffset = 528;
+        // WLAN_BSS_ENTRY (wlanapi.h, x64): DOT11_SSID(36) + uPhyId(4) + BSSID(6, 정렬 패딩 2)
+        // + BssType(4) + PhyType(4) + lRssi(4, 오프셋 56) + uLinkQuality(4, 오프셋 60)
+        // + ... + ulChCenterFrequency(4, 오프셋 92) + WLAN_RATE_SET(256, 오프셋 96)
+        // + ulIeOffset(4, 오프셋 352) + ulIeSize(4, 오프셋 356) = 360.
         public const int BssEntrySize = 360;
+        public const int BssRssiOffset = 56;
+        public const int BssQualityOffset = 60;
+        public const int BssChannelOffset = 92;
+
+        // 구조체 레이아웃이 바뀌면 잘못된 메모리를 읽는 대신 명시적으로 실패하게 한다.
+        // 개수 상한은 비정상 값을 걸러 내는 방어선이다 (인터페이스/주변 AP 모두 현실적인 상한).
+        public static void ValidateLayout(int ifaceCount, int bssCount)
+        {
+            if (IfaceStateOffset + 4 != IfaceItemSize || BssChannelOffset + 4 + 256 + 8 != BssEntrySize)
+                throw new InvalidOperationException("Native Wifi 구조체 레이아웃 가정이 맞지 않습니다.");
+            if (ifaceCount < 0 || ifaceCount > 64)
+                throw new InvalidOperationException("Wi-Fi 인터페이스 개수가 비정상입니다: " + ifaceCount);
+            if (bssCount < 0 || bssCount > 4096)
+                throw new InvalidOperationException("주변 네트워크 개수가 비정상입니다: " + bssCount);
+        }
     }
 
     class BssInfo
@@ -55,7 +77,7 @@ namespace WifiSignalChecker
         public int NearbyVersion;
         public DateTime LastScan;
         // 게이트웨이 핑
-        public string Gateway = "";
+        public string Gateway = "", PingError = "";
         public int LastPing = -1, PingCount;
         public double AvgPing = -1, LossPct;
     }
@@ -68,6 +90,7 @@ namespace WifiSignalChecker
         volatile bool stop, scanRequested;
         volatile string ifaceId = "";
         volatile string gateway = "";
+        volatile string pingError = "";
         Sample latest = new Sample();
         List<BssInfo> nearby = new List<BssInfo>();
         string nearbyError = "";
@@ -149,13 +172,14 @@ namespace WifiSignalChecker
             try
             {
                 int count = Marshal.ReadInt32(list, 0);
+                Native.ValidateLayout(count, 0);
                 bool found = false;
                 for (int i = 0; i < count; i++)
                 {
                     IntPtr item = new IntPtr(list.ToInt64() + 8 + i * Native.IfaceItemSize);
                     byte[] g = new byte[16];
                     Marshal.Copy(item, g, 0, 16);
-                    int state = Marshal.ReadInt32(item, 16 + 512);
+                    int state = Marshal.ReadInt32(item, Native.IfaceStateOffset);
                     // 연결된 어댑터를 우선 사용한다 (state 1 = connected)
                     if (!found || state == 1)
                     {
@@ -225,17 +249,18 @@ namespace WifiSignalChecker
             try
             {
                 int count = Marshal.ReadInt32(list, 4);
+                Native.ValidateLayout(0, count);
                 Dictionary<string, BssInfo> map = new Dictionary<string, BssInfo>();
                 for (int i = 0; i < count; i++)
                 {
                     IntPtr e = new IntPtr(list.ToInt64() + 8 + i * Native.BssEntrySize);
-                    int mhz = Marshal.ReadInt32(e, 92) / 1000;
+                    int mhz = Marshal.ReadInt32(e, Native.BssChannelOffset) / 1000;
                     BssInfo b = new BssInfo
                     {
                         Ssid = ReadSsid(e),
                         Bssid = ReadMac(new IntPtr(e.ToInt64() + 40)),
-                        Rssi = Marshal.ReadInt32(e, 56),
-                        Quality = Marshal.ReadInt32(e, 60),
+                        Rssi = Marshal.ReadInt32(e, Native.BssRssiOffset),
+                        Quality = Marshal.ReadInt32(e, Native.BssQualityOffset),
                         Channel = ChannelOf(mhz),
                         Band = BandOf(mhz),
                         Security = ParseSecurity(e)
@@ -373,9 +398,9 @@ namespace WifiSignalChecker
                             try
                             {
                                 PingReply r = ping.Send(gw, 900);
-                                if (r.Status == IPStatus.Success) result = (int)r.RoundtripTime;
+                                if (r.Status == IPStatus.Success) { result = (int)r.RoundtripTime; pingError = ""; }
                             }
-                            catch (PingException) { }
+                            catch (PingException ex) { pingError = ex.Message; } // 결과 -1로 손실 집계, 원인은 PingError에 남긴다
                             lock (pings)
                             {
                                 pings.Enqueue(result);
@@ -384,7 +409,7 @@ namespace WifiSignalChecker
                         }
                         else lock (pings) pings.Clear();
                     }
-                    catch (Exception) { }
+                    catch (Exception ex) { pingError = ex.Message; }
                     int wait = 1000 - (int)(DateTime.Now - t0).TotalMilliseconds;
                     if (wait > 0) Thread.Sleep(wait);
                 }
@@ -406,7 +431,7 @@ namespace WifiSignalChecker
 
         void FillPing(Sample s)
         {
-            s.Gateway = gateway;
+            s.Gateway = gateway; s.PingError = pingError;
             lock (pings)
             {
                 s.PingCount = pings.Count;
@@ -1050,7 +1075,7 @@ namespace WifiSignalChecker
                         bmp.Save(snapshotPath, ImageFormat.Png);
                     }
                 }
-                catch (Exception) { }
+                catch (Exception ex) { status.Notice("스냅샷을 저장할 수 없습니다. " + ex.Message, Theme.Lv1, 8000); }
                 Close();
             }
         }
@@ -1493,7 +1518,8 @@ namespace WifiSignalChecker
             streamCard.Graph.Window = (int)setWindow.Value;
             UpdateSession();
             UpdateChannel();
-            status.Notice("설정을 저장했습니다: " + prefs.FilePath, Theme.Lv5, 4000);
+            if (prefs.LastError.Length > 0) status.Notice(prefs.LastError, Theme.Lv1, 8000);
+            else status.Notice("설정을 저장했습니다: " + prefs.FilePath, Theme.Lv5, 4000);
         }
 
         // ---------- 기록 ----------
@@ -1502,6 +1528,7 @@ namespace WifiSignalChecker
             base.OnShown(e);
             sampler.Start();
             tick.Start();
+            string autoLogError = "";
             if (setAutoLog.On && snapshotPath == null)
             {
                 try
@@ -1510,9 +1537,10 @@ namespace WifiSignalChecker
                     Directory.CreateDirectory(dir);
                     StartLog(Path.Combine(dir, "wifi_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".csv"));
                 }
-                catch (Exception) { }
+                catch (Exception ex) { autoLogError = ex.Message; }
             }
             status.Message = "1초마다 측정합니다. ‘스캔’으로 주변 AP를 새로 읽습니다.";
+            if (autoLogError.Length > 0) status.Notice("자동 기록을 시작할 수 없습니다. " + autoLogError, Theme.Lv1, 8000);
             UpdateSession();
         }
 
@@ -1609,7 +1637,7 @@ namespace WifiSignalChecker
 
         void CloseLog()
         {
-            if (log != null) { try { log.Dispose(); } catch (IOException) { } }
+            if (log != null) { try { log.Dispose(); } catch (IOException ex) { System.Diagnostics.Debug.WriteLine("로그 닫기 실패: " + ex.Message); } }
             log = null; logRows = 0;
             top.Log.Label = "기록"; top.Log.Glyph = Glyph.Record; top.Log.Active = false;
             top.Log.Invalidate();
